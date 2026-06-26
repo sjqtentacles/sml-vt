@@ -2,37 +2,62 @@
 
 [![CI](https://github.com/sjqtentacles/sml-vt/actions/workflows/ci.yml/badge.svg)](https://github.com/sjqtentacles/sml-vt/actions/workflows/ci.yml)
 
-A minimal VT-style **terminal grid** for Standard ML: a fixed-size character
-screen you can write text into (interpreting newlines and basic cursor
-positioning) and render back to a string.
+A VT-style **terminal grid** for Standard ML: a fixed-size screen of
+attributed cells you can write text and ANSI escape sequences into (colors,
+cursor positioning, movement, erase, scroll, line wrap) and render back to
+either plain text or re-colored ANSI output.
 
 ## API
 
 ```sml
-type grid = { cols : int, rows : int, cells : char array }
+type cell = { ch : char, fg : Ansi.color, bg : Ansi.color,
+              bold : bool, underline : bool, reverse : bool }
+type grid
 
 Vt.empty (cols, rows)    (* a blank grid filled with spaces *)
-Vt.render grid input     (* write `input` into the grid, returns the new grid *)
-Vt.toString grid         (* the grid as rows joined by newlines *)
+Vt.render grid input     (* write `input` (text + ANSI) into the grid *)
+Vt.toString grid         (* plain text, rows joined by newlines *)
+Vt.toAnsi grid           (* re-emit cells with SGR color runs *)
+Vt.dims grid             (* (cols, rows) *)
+Vt.cursor grid           (* (col, row), 0-based *)
+Vt.cellAt grid (col,row) (* the attributed cell at a position *)
 ```
 
 ```sml
 val g = Vt.empty (10, 3)
-val g = Vt.render g "hi\nthere"
-print (Vt.toString g)
+val g = Vt.render g "\027[1;31mhi\027[0m\nthere"
+print (Vt.toString g)    (* "hi        \nthere     \n          " *)
+print (Vt.toAnsi g)      (* same text, with the 'hi' re-colored bold red *)
 ```
 
-`render` interprets printable characters, newlines, and cursor-position escape
-sequences (parsed via `sml-ansi`).
+`render` interprets:
+
+- printable characters (writing them with the current pen) and `\n` / `\r`;
+- **SGR** (`ESC[...m`) — updates the active pen: bold/underline/reverse,
+  standard/bright/256/truecolor fg & bg, and resets;
+- **CUP** (`ESC[r;cH`, 1-based) and **cursor moves** (`ESC[nA`..`ESC[nG`),
+  clamped to the grid;
+- **erase** line (`ESC[nK`) and screen (`ESC[nJ`);
+- **scroll up** (`ESC[nS`).
+
+Writing past the last column **wraps** to the next line; writing past the last
+row **scrolls** the screen up by one line (the top line is lost).
+
+## Vendored dependency
+
+This repo vendors a copy of [`sml-ansi`](https://github.com/sjqtentacles/sml-ansi)
+under `lib/github.com/sjqtentacles/sml-ansi/` so it builds standalone. It is kept
+in sync with the canonical library (the parser must emit `Cursor`/`CursorMove`/
+`Erase`/`Scroll` fragments for `render` to interpret them).
 
 ## Scope and limitations
 
-- A character grid only: no per-cell colors/attributes, scrollback, or line
-  wrapping policy beyond writing into the fixed `cols × rows` buffer.
-- Escape-sequence handling is limited to what `sml-ansi` exposes (text, SGR
-  which is ignored for the monochrome grid, and cursor positioning). Full
-  VT100/xterm control-sequence coverage is out of scope.
-- Writing past the grid bounds is clamped/ignored rather than scrolling.
+- A single screen buffer: no scrollback history, alternate screen, or tab stops.
+- Escape-sequence coverage is what `sml-ansi` parses; OSC/DCS and many xterm
+  private modes are ignored. `ESC[s`/`ESC[u` (save/restore) are accepted but not
+  yet acted upon.
+- `toAnsi` resets attributes after every cell rather than emitting minimal SGR
+  runs — correct, but not the most compact output.
 
 ## Installing with smlpkg
 
@@ -63,10 +88,11 @@ sml.pkg
 Makefile
 lib/github.com/sjqtentacles/sml-vt/
   vt.sig
-  vt.sml       fixed-size character grid renderer
+  vt.sml       attributed terminal grid renderer (text + ANSI)
   vt.mlb
+lib/github.com/sjqtentacles/sml-ansi/   (vendored dependency)
 test/
-  test.sml     write text, newline handling, toString
+  test.sml     text, wrap, scroll, cursor, erase, color tests
 ```
 
 ## License
