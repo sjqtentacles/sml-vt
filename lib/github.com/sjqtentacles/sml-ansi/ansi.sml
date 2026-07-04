@@ -14,10 +14,22 @@ struct
     | Save | Restore
     | Unknown of string
 
+  (* Total parse of one parameter: SOME only for a value representable in a
+     signed 32-bit int.  Int.fromString RAISES Overflow past the fixed Int
+     width (32-bit on MLton, 63-bit on Poly/ML), which would crash the parser
+     on MLton and diverge from Poly/ML; parsing via IntInf with a range check
+     keeps it total and byte-identical.  An oversized parameter yields NONE and
+     is dropped by mapPartial, never raised. *)
+  fun intOpt s =
+    case IntInf.fromString s of
+        SOME n => if n >= ~2147483648 andalso n <= 2147483647
+                  then SOME (IntInf.toInt n) else NONE
+      | NONE => NONE
+
   (* parse a ';'-separated numeric parameter list; missing/garbage -> ignored *)
   fun parseNums s =
     if s = "" then []
-    else List.mapPartial Int.fromString (String.fields (fn c => c = #";") s)
+    else List.mapPartial intOpt (String.fields (fn c => c = #";") s)
 
   fun parse s =
     let
