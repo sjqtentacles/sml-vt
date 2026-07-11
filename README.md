@@ -81,6 +81,41 @@ make all-tests   # both
 make clean
 ```
 
+## Example
+
+`make example` builds and runs [`examples/demo.sml`](examples/demo.sml), which
+writes text and ANSI/SGR escapes into a terminal grid via `Vt.render` and reads
+it back as plain text, colored ANSI, cursor/dims, and individual cell attributes
+(output is byte-identical under MLton and Poly/ML):
+
+```
+Blank 12x3 grid:
+            
+            
+            
+
+After writing bold-red "Hello" then green ", world":
+Hello, world
+            
+            
+
+dims=(12,3)  cursor=(12,0)
+cell at (0,0): ch=H bold=true
+
+Re-emitted as ANSI (SGR runs around each cell):
+[1;31mH[0m[1;31me[0m[1;31ml[0m[1;31ml[0m[1;31mo[0m[32m,[0m[32m [0m[32mw[0m[32mo[0m[32mr[0m[32ml[0m[32md[0m
+            
+            
+
+Cursor positioning (CUP) + erase-to-end-of-line, on a fresh grid:
+abcde     
+          
+
+Line wrap onto a narrow grid:
+abcde
+fgh  
+```
+
 ## Project layout
 
 ```
