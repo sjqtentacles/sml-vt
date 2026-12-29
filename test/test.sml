@@ -46,5 +46,119 @@ structure Tests = struct
     val () = check "cell bold" (#bold (V.cellAt gB (0,0)))
     val () = check "dims" (V.dims gB = (4, 2))
     val () = check "cursor advanced" (V.cursor gB = (2, 0))
+
+    (* render each chunk in turn into a fresh grid *)
+    fun go dims chunks = List.foldl (fn (s, g) => V.render g s) (V.empty dims) chunks
+    fun screen name dims chunks expected =
+      checkString name (expected, V.toString (go dims chunks))
+    fun cursorAt name dims chunks expected =
+      check name (V.cursor (go dims chunks) = expected)
+    fun plain (c : V.cell) =
+      not (#bold c) andalso not (#underline c) andalso not (#reverse c)
+      andalso #fg c = A.Default andalso #bg c = A.Default
+
+    val () = section "erase in display modes"
+    val abc = "abc\ndef\nghi\027[2;2H"
+    val () = screen "ED default = cursor to end" (3,3) [abc ^ "\027[J"] "abc\nd  \n   "
+    val () = screen "ED 0" (3,3) [abc ^ "\027[0J"] "abc\nd  \n   "
+    val () = screen "ED 1 = start to cursor" (3,3) [abc ^ "\027[1J"] "   \n  f\nghi"
+    val () = screen "ED 2" (3,3) [abc ^ "\027[2J"] "   \n   \n   "
+    val () = screen "ED 3" (3,3) [abc ^ "\027[3J"] "   \n   \n   "
+    val () = screen "unknown ED mode is ignored" (3,3) [abc ^ "\027[9J"] "abc\ndef\nghi"
+    val () = screen "ED ? 2" (3,3) [abc ^ "\027[?2J"] "   \n   \n   "
+
+    val () = section "sequences split across render calls"
+    val redX = "\027[31mX"
+    fun splitAt k =
+      let val g = go (3,1) [String.substring (redX, 0, k), String.extract (redX, k, NONE)]
+      in V.toString g = "X  " andalso #fg (V.cellAt g (0,0)) = A.Idx 1 end
+    val () = check "CSI split at every position"
+                   (List.all splitAt (List.tabulate (String.size redX + 1, fn k => k)))
+    val () = check "CSI one byte at a time"
+                   (V.toString (go (3,1) (List.map String.str (String.explode redX))) = "X  ")
+    val () = screen "OSC one byte at a time" (3,1)
+               (List.map String.str (String.explode "\027]0;title\027\\ok")) "ok "
+    val () = check "unfinished CSI leaves the pen alone"
+                   (#bold (V.cellAt (go (3,1) ["\027[1mA\027[", "4mB"]) (1,0)))
+
+    val () = section "SGR reset and malformed colours"
+    val () = check "ESC[m resets the pen"
+                   (plain (V.cellAt (go (2,1) ["\027[1;4;31mA\027[mB"]) (1,0)))
+    fun pen name sgr =
+      check name (plain (V.cellAt (go (2,1) ["\027[" ^ sgr ^ "mX"]) (0,0)))
+    val () = pen "truncated 38;2" "38;2;1;4"
+    val () = pen "truncated 48;5" "48;5"
+    val () = pen "unknown colour space" "38;7;1;4"
+    val () = pen "index 256" "38;5;256"
+    val () = pen "index -1" "48;5;-1"
+    val () = pen "RGB component 256" "48;2;0;256;0"
+    val () = pen "RGB component -1" "38;2;-1;0;0"
+    val () = check "indices 0 and 255 are valid"
+                   (let val c = V.cellAt (go (2,1) ["\027[38;5;255;48;5;0mX"]) (0,0)
+                    in #fg c = A.Idx 255 andalso #bg c = A.Idx 0 end)
+    val () = check "codes after a bad colour still apply"
+                   (#bold (V.cellAt (go (2,1) ["\027[38;5;300;1mX"]) (0,0)))
+    val () = check "private and oversized SGR do not reset"
+                   (#bold (V.cellAt (go (2,1) ["\027[1m\027[>4m\027[99999999999mX"]) (0,0)))
+
+    val () = section "colon-form colours are ignored on their own"
+    fun attrs sgr =
+      let val c = V.cellAt (go (2,1) ["\027[" ^ sgr ^ "mX"]) (0,0)
+      in (#bold c, #underline c, #fg c = A.Default andalso #bg c = A.Default) end
+    val () = check "38:5:n;1 is bold" (attrs "38:5:196;1" = (true, false, true))
+    val () = check "38:2::r:g:b;4 is underlined" (attrs "38:2::1:2:3;4" = (false, true, true))
+    val () = check "1;48:5:n;4 is both" (attrs "1;48:5:7;4" = (true, true, true))
+    val () = check "a colon colour alone does not reset"
+                   (attrs "1m\027[38:5:196" = (true, false, true))
+
+    val () = section "grids with no cells"
+    val () = List.app
+      (fn (c, r) =>
+         check (Int.toString c ^ "x" ^ Int.toString r ^ " accepts erase and moves")
+           (List.all
+              (fn s => (V.dims (go (c, r) [s, s]) = (c, r)) handle _ => false)
+              ["\027[H\027[J", "\027[J", "\027[1J", "\027[2J", "\027[H\027[1J",
+               "\027[5;5H\027[J", "\027[C\027[1J", "\r\027[B\027[J"]))
+      [(0, 0), (0, 3), (3, 0)]
+
+    val () = section "control characters and non-CSI escapes"
+    val () = screen "BS moves left" (3,1) ["a\bb"] "b  "
+    val () = screen "BS stops at column 0" (3,1) ["\b\ba"] "a  "
+    val () = screen "HT moves to the next multiple of 8" (12,1) ["a\tb"] "a       b   "
+    val () = screen "HT stops at the last column" (4,1) ["a\tb"] "a  b"
+    val () = screen "VT and FF act as LF" (1,3) ["a\vb\fc"] "a\nb\nc"
+    val () = screen "NUL, BEL and DEL are dropped" (3,1) ["\000a\007b\127c"] "abc"
+    val () = screen "OSC ended by BEL" (4,1) ["\027]0;t\007ls"] "ls  "
+    val () = screen "OSC ended by ST" (4,1) ["\027]0;t\027\\ls"] "ls  "
+    val () = screen "DCS, APC and PM" (4,1)
+               ["\027Pq\027\\a\027_x\027\\b\027^y\027\\c"] "abc "
+    val () = screen "two- and three-byte escapes" (4,1)
+               ["\0277a\027(Bb\027)0c\027#8d"] "abcd"
+    val () = screen "private mode" (4,1) ["\027[?25la"] "a   "
+    val () = screen "non-letter final byte" (4,1) ["\027[3~abc"] "abc "
+
+    val () = section "huge parameters"
+    val () = cursorAt "CUD 2^31-1" (3,3) ["\n\027[2147483647B"] (0,2)
+    val () = cursorAt "CUF 2^31-1" (3,3) ["a\027[2147483647C"] (2,0)
+    val () = cursorAt "CUU 2^31-1" (3,3) ["\n\n\027[2147483647A"] (0,0)
+    val () = cursorAt "CUP -2^31" (3,3) ["\027[-2147483648;-2147483648H"] (0,0)
+    val () = cursorAt "CHA -2^31" (3,3) ["\027[-2147483648G"] (0,0)
+    val () = screen "SD 2^31-1" (2,2) ["ab\ncd\027[2147483647T"] "  \n  "
+
+    val () = section "deferred wrap"
+    val () = cursorAt "cursor stays on the last column" (3,2) ["abc"] (2,0)
+    val () = cursorAt "next character wraps" (3,2) ["abc", "d"] (1,1)
+    val () = screen "CUB from the last column" (3,1) ["abc\027[DX"] "aXc"
+    val () = screen "EL at the last column" (3,1) ["abc\027[K"] "ab "
+    val () = screen "BS at the last column" (3,1) ["abc\bX"] "aXc"
+    val () = screen "CR cancels the wrap" (3,2) ["abc\rX"] "Xbc\n   "
+    val () = screen "LF after a full line moves one row" (3,3) ["abc\nd"] "abc\nd  \n   "
+    val () = screen "SGR keeps the wrap" (3,2) ["abc\027[1md"] "abc\nd  "
+
+    val () = section "scroll up and down"
+    val () = screen "SD 1" (1,3) ["a\nb\nc\027[T"] " \na\nb"
+    val () = screen "SD 2" (1,3) ["a\nb\nc\027[2T"] " \n \na"
+    val () = screen "SU 1" (1,3) ["a\nb\nc\027[S"] "b\nc\n "
+    val () = screen "SU 2^31-1" (2,2) ["ab\ncd\027[2147483647S"] "  \n  "
   in Harness.run () end
 end
