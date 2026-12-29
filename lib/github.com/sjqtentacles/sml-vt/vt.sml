@@ -7,7 +7,9 @@ struct
                bold : bool, underline : bool, reverse : bool }
 
   type grid = { cols : int, rows : int, cells : cell array,
-                row : int ref, col : int ref, pen : pen ref }
+                row : int ref, col : int ref, pen : pen ref,
+                wrap : bool ref,        (* last column written, wrap deferred *)
+                pending : string ref }  (* unfinished escape sequence *)
 
   val defaultPen : pen =
     { fg = Ansi.Default, bg = Ansi.Default, bold = false, underline = false, reverse = false }
@@ -23,7 +25,8 @@ struct
   fun empty (cols, rows) : grid =
     { cols = cols, rows = rows,
       cells = Array.array (cols * rows, blankCell ()),
-      row = ref 0, col = ref 0, pen = ref defaultPen }
+      row = ref 0, col = ref 0, pen = ref defaultPen,
+      wrap = ref false, pending = ref "" }
 
   fun dims ({ cols, rows, ... } : grid) = (cols, rows)
   fun cursor ({ row, col, ... } : grid) = (!col, !row)
@@ -49,8 +52,27 @@ struct
           (List.tabulate (cols, fn c => c))
     in () end
 
-  (* apply a single SGR parameter to the active pen *)
-  fun applySgr (p : pen, codes) =
+  (* scroll the screen down by one line: copy rows 0..rows-2 to 1..rows-1, blank first *)
+  fun scrollDown ({ cols, rows, cells, ... } : grid) =
+    let
+      fun copy r =
+        if r < 1 then ()
+        else
+          (List.app
+             (fn c => Array.update (cells, idx (cols, c, r), Array.sub (cells, idx (cols, c, r - 1))))
+             (List.tabulate (cols, fn c => c));
+           copy (r - 1))
+      val () = copy (rows - 1)
+    in
+      List.app (fn c => Array.update (cells, idx (cols, c, 0), blankCell ()))
+        (List.tabulate (cols, fn c => c))
+    end
+
+  fun isByte k = k >= 0 andalso k <= 255
+
+  (* apply a list of SGR parameters to the active pen; ESC[m is ESC[0m *)
+  fun applySgr (_ : pen, []) = defaultPen
+    | applySgr (p, codes) =
     let
       fun step (p : pen, cs) =
         case cs of
@@ -64,10 +86,24 @@ struct
           | 27 :: rest => step ({ fg = #fg p, bg = #bg p, bold = #bold p, underline = #underline p, reverse = false }, rest)
           | 39 :: rest => step ({ fg = Ansi.Default, bg = #bg p, bold = #bold p, underline = #underline p, reverse = #reverse p }, rest)
           | 49 :: rest => step ({ fg = #fg p, bg = Ansi.Default, bold = #bold p, underline = #underline p, reverse = #reverse p }, rest)
-          | 38 :: 5 :: k :: rest => step ({ fg = Ansi.Idx k, bg = #bg p, bold = #bold p, underline = #underline p, reverse = #reverse p }, rest)
-          | 38 :: 2 :: r :: g :: b :: rest => step ({ fg = Ansi.Rgb (r,g,b), bg = #bg p, bold = #bold p, underline = #underline p, reverse = #reverse p }, rest)
-          | 48 :: 5 :: k :: rest => step ({ fg = #fg p, bg = Ansi.Idx k, bold = #bold p, underline = #underline p, reverse = #reverse p }, rest)
-          | 48 :: 2 :: r :: g :: b :: rest => step ({ fg = #fg p, bg = Ansi.Rgb (r,g,b), bold = #bold p, underline = #underline p, reverse = #reverse p }, rest)
+          | 38 :: 5 :: k :: rest =>
+              step (if isByte k
+                    then { fg = Ansi.Idx k, bg = #bg p, bold = #bold p, underline = #underline p, reverse = #reverse p }
+                    else p, rest)
+          | 38 :: 2 :: r :: g :: b :: rest =>
+              step (if isByte r andalso isByte g andalso isByte b
+                    then { fg = Ansi.Rgb (r,g,b), bg = #bg p, bold = #bold p, underline = #underline p, reverse = #reverse p }
+                    else p, rest)
+          | 48 :: 5 :: k :: rest =>
+              step (if isByte k
+                    then { fg = #fg p, bg = Ansi.Idx k, bold = #bold p, underline = #underline p, reverse = #reverse p }
+                    else p, rest)
+          | 48 :: 2 :: r :: g :: b :: rest =>
+              step (if isByte r andalso isByte g andalso isByte b
+                    then { fg = #fg p, bg = Ansi.Rgb (r,g,b), bold = #bold p, underline = #underline p, reverse = #reverse p }
+                    else p, rest)
+          | 38 :: _ => p  (* malformed colour: its operands are not codes *)
+          | 48 :: _ => p
           | code :: rest =>
               if code >= 30 andalso code <= 37
               then step ({ fg = Ansi.Idx (code - 30), bg = #bg p, bold = #bold p, underline = #underline p, reverse = #reverse p }, rest)
@@ -82,28 +118,53 @@ struct
 
   fun render (g : grid) s =
     let
-      val { cols, rows, cells, row, col, pen } = g
+      val { cols, rows, cells, row, col, pen, wrap, pending } = g
       fun clampCursor () =
         (if !col < 0 then col := 0 else ();
          if !row < 0 then row := 0 else ();
          if !col >= cols then col := cols - 1 else ();
          if !row >= rows then row := rows - 1 else ())
+      (* No parameter needs to exceed the grid; clamping first keeps the
+         cursor arithmetic below from overflowing. *)
+      val limit = Int.max (cols, rows)
+      fun clampParam n = Int.max (~limit, Int.min (n, limit))
+      fun newline () =
+        (wrap := false; row := !row + 1; col := 0;
+         if !row >= rows then (scrollUp g; row := rows - 1) else ())
       fun writeChar c =
-        if c = #"\n" then (row := !row + 1; col := 0;
-                           if !row >= rows then (scrollUp g; row := rows - 1) else ())
-        else if c = #"\r" then col := 0
-        else
-          (* wrap to next line if at right edge *)
-          (if !col >= cols then
-             (col := 0; row := !row + 1;
-              if !row >= rows then (scrollUp g; row := rows - 1) else ())
-           else ();
-           Array.update (cells, idx (cols, !col, !row), penToCell (c, !pen));
-           col := !col + 1)
+        case Char.ord c of
+            8 => (wrap := false; col := Int.max (!col - 1, 0))
+          | 9 => (wrap := false; col := Int.min ((!col div 8 + 1) * 8, cols - 1))
+          | 10 => newline ()
+          | 11 => newline ()
+          | 12 => newline ()
+          | 13 => (wrap := false; col := 0)
+          | 127 => ()
+          | k =>
+              if k < 32 then ()
+              else
+                (* The cursor stays on the last column once it is written; the
+                   next printable character is what wraps. *)
+                (if !wrap then newline () else ();
+                 Array.update (cells, idx (cols, !col, !row), penToCell (c, !pen));
+                 if !col >= cols - 1 then wrap := true else col := !col + 1)
       fun eraseScreen mode =
-        (* mode 2 (or default here): clear entire screen *)
-        List.app (fn i => Array.update (cells, i, blankCell ()))
-          (List.tabulate (cols * rows, fn i => i))
+        (* mode 0: cursor to end; 1: start to cursor; 2, 3: whole screen *)
+        let
+          (* the clamps matter only on a grid with no cells *)
+          val last = cols * rows - 1
+          val here = Int.max (idx (cols, !col, !row), 0)
+          val (lo, hi) =
+            case mode of
+                0 => (here, last)
+              | 1 => (0, Int.min (here, last))
+              | 2 => (0, last)
+              | 3 => (0, last)
+              | _ => (0, ~1)
+        in
+          List.app (fn i => Array.update (cells, i, blankCell ()))
+            (List.tabulate (Int.max (hi - lo + 1, 0), fn k => lo + k))
+        end
       fun eraseLine mode =
         (* mode 0: cursor to end; 1: start to cursor; 2: whole line *)
         let
@@ -120,15 +181,18 @@ struct
         end
       fun handle_ fr =
         case fr of
-            Ansi.Text t => List.app writeChar (String.explode t)
+            Ansi.Text _ => ()  (* only control sequences are handed to Ansi *)
           | Ansi.Sgr codes => pen := applySgr (!pen, codes)
           | Ansi.Cursor { row = r, col = c } =>
               (* CUP is 1-based; ESC[H homes to (0,0) *)
-              (case r of SOME rv => row := rv - 1 | NONE => row := 0;
-               case c of SOME cv => col := cv - 1 | NONE => col := 0;
+              (wrap := false;
+               case r of SOME rv => row := clampParam rv - 1 | NONE => row := 0;
+               case c of SOME cv => col := clampParam cv - 1 | NONE => col := 0;
                clampCursor ())
-          | Ansi.CursorMove { dir, n } =>
-              (case dir of
+          | Ansi.CursorMove { dir, n = param } =>
+              let val n = clampParam param in
+              (wrap := false;
+               case dir of
                    #"A" => row := !row - n
                  | #"B" => row := !row + n
                  | #"C" => col := !col + n
@@ -138,15 +202,99 @@ struct
                  | #"G" => col := n - 1
                  | _ => ();
                clampCursor ())
+              end
           | Ansi.Erase { what, n } =>
-              (case what of #"J" => eraseScreen n | #"K" => eraseLine n | _ => ())
+              (wrap := false;
+               case what of #"J" => eraseScreen n | #"K" => eraseLine n | _ => ())
           | Ansi.Scroll { up, n } =>
-              List.app (fn _ => if up then scrollUp g else ()) (List.tabulate (Int.max (n,0), fn k => k))
+              List.app (fn _ => if up then scrollUp g else scrollDown g)
+                (List.tabulate (Int.max (Int.min (n, rows), 0), fn k => k))
           | Ansi.Save => ()
           | Ansi.Restore => ()
           | Ansi.Unknown _ => ()
+
+      (* One complete control sequence ESC [ body final. Private sequences
+         (body starting with one of < = > ?) are not the standard ones with the
+         same final byte, so they are ignored; the exception is ESC[?J and
+         ESC[?K, which erase like ESC[J and ESC[K on a grid without protected
+         cells. *)
+      fun csi (body, final) =
+        let
+          val private = body <> "" andalso Char.contains "<=>?" (String.sub (body, 0))
+          (* Colon-form colours (38:5:n, 38:2:...) are not supported. Ansi
+             would reduce one to a bare 38, which takes the codes after it for
+             operands, so they are taken out here. *)
+          fun colonColour f =
+            String.isPrefix "38:" f orelse String.isPrefix "48:" f
+          fun dropColonColours b =
+            String.concatWith ";"
+              (List.filter (not o colonColour) (String.fields (fn c => c = #";") b))
+          fun run b =
+            case Ansi.parse ("\027[" ^ (if final = #"m" then dropColonColours b else b)
+                             ^ String.str final) of
+                (* parameters out of range were dropped, not left empty *)
+                [Ansi.Sgr []] => if CharVector.exists Char.isDigit b then ()
+                                 else handle_ (Ansi.Sgr [])
+              | frs => List.app handle_ frs
+        in
+          if not (Char.isAlpha final) then ()
+          else if private then
+            if String.sub (body, 0) = #"?" andalso (final = #"J" orelse final = #"K")
+            then run (String.extract (body, 1, NONE)) else ()
+          else run body
+        end
+
+      val s = !pending ^ s
+      val () = pending := ""
+      val n = String.size s
+      fun byte i = Char.ord (String.sub (s, i))
+
+      (* Text, controls and escape sequences from i on. A sequence cut off by
+         the end of the input is kept in `pending` for the next render. *)
+      fun ground i =
+        if i >= n then ()
+        else if byte i = 27 then escape (i + 1)
+        else (writeChar (String.sub (s, i)); ground (i + 1))
+      and escape i =
+        if i >= n then pending := "\027"
+        else
+          case String.sub (s, i) of
+              #"[" => control (i + 1, i + 1)
+            | #"]" => skipString (i, i + 1)   (* OSC *)
+            | #"P" => skipString (i, i + 1)   (* DCS *)
+            | #"_" => skipString (i, i + 1)   (* APC *)
+            | #"^" => skipString (i, i + 1)   (* PM *)
+            | #"X" => skipString (i, i + 1)   (* SOS *)
+            | _ => skipShort (i, i)
+      (* ESC, any intermediates 0x20-0x2F, one final byte: ignored *)
+      and skipShort (start, i) =
+        if i >= n then pending := "\027" ^ String.extract (s, start, NONE)
+        else if byte i < 32 then ground i
+        else if byte i < 48 then skipShort (start, i + 1)
+        else ground (i + 1)
+      and control (start, i) =
+        if i >= n then pending := "\027[" ^ String.extract (s, start, NONE)
+        else if byte i < 32 orelse byte i > 126 then ground i  (* aborted *)
+        else if byte i < 64 then control (start, i + 1)
+        else (csi (String.substring (s, start, i - start), String.sub (s, i));
+              ground (i + 1))
+      (* A string runs to BEL or ESC \; CAN, SUB or another escape sequence
+         abort it. Its text is dropped, so only its introducer is pending. *)
+      and skipString (start, i) =
+        if i >= n then pending := "\027" ^ String.str (String.sub (s, start))
+        else
+          case byte i of
+              7 => ground (i + 1)
+            | 24 => ground (i + 1)
+            | 26 => ground (i + 1)
+            | 27 =>
+                if i + 1 >= n
+                then pending := "\027" ^ String.str (String.sub (s, start)) ^ "\027"
+                else if String.sub (s, i + 1) = #"\\" then ground (i + 2)
+                else ground i
+            | _ => skipString (start, i + 1)
     in
-      List.app handle_ (Ansi.parse s); g
+      ground 0; g
     end
 
   fun toString ({ cols, rows, cells, ... } : grid) =

@@ -32,16 +32,24 @@ print (Vt.toAnsi g)      (* same text, with the 'hi' re-colored bold red *)
 
 `render` interprets:
 
-- printable characters (writing them with the current pen) and `\n` / `\r`;
+- printable characters (writing them with the current pen);
+- controls: `\n` (also VT and FF) starts a new line, `\r` returns to column 0,
+  BS moves left, HT moves to the next multiple of 8; other control bytes are
+  dropped;
 - **SGR** (`ESC[...m`) — updates the active pen: bold/underline/reverse,
-  standard/bright/256/truecolor fg & bg, and resets;
+  standard/bright/256/truecolor fg & bg, and resets; malformed or out-of-range
+  colors are ignored;
 - **CUP** (`ESC[r;cH`, 1-based) and **cursor moves** (`ESC[nA`..`ESC[nG`),
   clamped to the grid;
-- **erase** line (`ESC[nK`) and screen (`ESC[nJ`);
-- **scroll up** (`ESC[nS`).
+- **erase** line (`ESC[nK`) and screen (`ESC[nJ`), modes 0, 1 and 2;
+- **scroll up** (`ESC[nS`) and **down** (`ESC[nT`).
+
+A sequence cut off at the end of one `render` call is completed by the next.
 
 Writing past the last column **wraps** to the next line; writing past the last
-row **scrolls** the screen up by one line (the top line is lost).
+row **scrolls** the screen up by one line (the top line is lost). The wrap is
+deferred: after the last column is written the cursor stays on it until the next
+printable character.
 
 ## Vendored dependency
 
@@ -52,9 +60,10 @@ in sync with the canonical library (the parser must emit `Cursor`/`CursorMove`/
 
 ## Scope and limitations
 
-- A single screen buffer: no scrollback history, alternate screen, or tab stops.
-- Escape-sequence coverage is what `sml-ansi` parses; OSC/DCS and many xterm
-  private modes are ignored. `ESC[s`/`ESC[u` (save/restore) are accepted but not
+- A single screen buffer: no scrollback history, alternate screen, or settable tab
+  stops.
+- Escape-sequence coverage is what `sml-ansi` parses; OSC/DCS strings, short
+  escapes such as `ESC(B`, and private modes are skipped. `ESC[s`/`ESC[u` (save/restore) are accepted but not
   yet acted upon.
 - `toAnsi` resets attributes after every cell rather than emitting minimal SGR
   runs — correct, but not the most compact output.
@@ -99,7 +108,7 @@ Hello, world
             
             
 
-dims=(12,3)  cursor=(12,0)
+dims=(12,3)  cursor=(11,0)
 cell at (0,0): ch=H bold=true
 
 Re-emitted as ANSI (SGR runs around each cell):
