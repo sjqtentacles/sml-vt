@@ -14,7 +14,8 @@ type cell = { ch : char, fg : Ansi.color, bg : Ansi.color,
               bold : bool, underline : bool, reverse : bool }
 type grid
 
-Vt.empty (cols, rows)    (* a blank grid filled with spaces *)
+Vt.empty (cols, rows)    (* a blank grid filled with spaces; raises Vt.Dimensions
+                            on a negative size or more than 2^31-1 cells *)
 Vt.render grid input     (* write `input` (text + ANSI) into the grid *)
 Vt.toString grid         (* plain text, rows joined by newlines *)
 Vt.toAnsi grid           (* re-emit cells with SGR color runs *)
@@ -40,7 +41,7 @@ print (Vt.toAnsi g)      (* same text, with the 'hi' re-colored bold red *)
   standard/bright/256/truecolor fg & bg, and resets; malformed or out-of-range
   colors are ignored;
 - **CUP** (`ESC[r;cH`, 1-based) and **cursor moves** (`ESC[nA`..`ESC[nG`),
-  clamped to the grid;
+  clamped to the grid; an omitted or zero parameter means 1;
 - **erase** line (`ESC[nK`) and screen (`ESC[nJ`), modes 0, 1 and 2;
 - **scroll up** (`ESC[nS`) and **down** (`ESC[nT`).
 

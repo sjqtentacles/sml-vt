@@ -22,11 +22,18 @@ struct
     { ch = ch, fg = #fg p, bg = #bg p, bold = #bold p,
       underline = #underline p, reverse = #reverse p }
 
+  exception Dimensions
+
+  (* A size of 0 is allowed: such a grid has no cells and ignores input. *)
   fun empty (cols, rows) : grid =
-    { cols = cols, rows = rows,
-      cells = Array.array (cols * rows, blankCell ()),
-      row = ref 0, col = ref 0, pen = ref defaultPen,
-      wrap = ref false, pending = ref "" }
+    if cols < 0 orelse rows < 0
+       orelse IntInf.fromInt cols * IntInf.fromInt rows > 2147483647
+    then raise Dimensions
+    else
+      { cols = cols, rows = rows,
+        cells = Array.array (cols * rows, blankCell ()),
+        row = ref 0, col = ref 0, pen = ref defaultPen,
+        wrap = ref false, pending = ref "" }
 
   fun dims ({ cols, rows, ... } : grid) = (cols, rows)
   fun cursor ({ row, col, ... } : grid) = (!col, !row)
@@ -119,6 +126,7 @@ struct
   fun render (g : grid) s =
     let
       val { cols, rows, cells, row, col, pen, wrap, pending } = g
+      val noCells = cols = 0 orelse rows = 0
       fun clampCursor () =
         (if !col < 0 then col := 0 else ();
          if !row < 0 then row := 0 else ();
@@ -132,6 +140,7 @@ struct
         (wrap := false; row := !row + 1; col := 0;
          if !row >= rows then (scrollUp g; row := rows - 1) else ())
       fun writeChar c =
+        if noCells then () else
         case Char.ord c of
             8 => (wrap := false; col := Int.max (!col - 1, 0))
           | 9 => (wrap := false; col := Int.min ((!col div 8 + 1) * 8, cols - 1))
@@ -151,13 +160,12 @@ struct
       fun eraseScreen mode =
         (* mode 0: cursor to end; 1: start to cursor; 2, 3: whole screen *)
         let
-          (* the clamps matter only on a grid with no cells *)
           val last = cols * rows - 1
-          val here = Int.max (idx (cols, !col, !row), 0)
+          val here = idx (cols, !col, !row)
           val (lo, hi) =
             case mode of
                 0 => (here, last)
-              | 1 => (0, Int.min (here, last))
+              | 1 => (0, here)
               | 2 => (0, last)
               | 3 => (0, last)
               | _ => (0, ~1)
@@ -180,6 +188,7 @@ struct
             (List.tabulate (Int.max (hi - lo + 1, 0), fn k => lo + k))
         end
       fun handle_ fr =
+        if noCells then () else
         case fr of
             Ansi.Text _ => ()  (* only control sequences are handed to Ansi *)
           | Ansi.Sgr codes => pen := applySgr (!pen, codes)
@@ -190,7 +199,8 @@ struct
                case c of SOME cv => col := clampParam cv - 1 | NONE => col := 0;
                clampCursor ())
           | Ansi.CursorMove { dir, n = param } =>
-              let val n = clampParam param in
+              (* 0 means the default, 1; a CHA of 0 is column 1 as well *)
+              let val n = Int.max (clampParam param, 1) in
               (wrap := false;
                case dir of
                    #"A" => row := !row - n
@@ -208,7 +218,7 @@ struct
                case what of #"J" => eraseScreen n | #"K" => eraseLine n | _ => ())
           | Ansi.Scroll { up, n } =>
               List.app (fn _ => if up then scrollUp g else scrollDown g)
-                (List.tabulate (Int.max (Int.min (n, rows), 0), fn k => k))
+                (List.tabulate (Int.max (Int.min (n, rows), 1), fn k => k))
           | Ansi.Save => ()
           | Ansi.Restore => ()
           | Ansi.Unknown _ => ()
@@ -226,13 +236,28 @@ struct
              operands, so they are taken out here. *)
           fun colonColour f =
             String.isPrefix "38:" f orelse String.isPrefix "48:" f
-          fun dropColonColours b =
-            String.concatWith ";"
-              (List.filter (not o colonColour) (String.fields (fn c => c = #";") b))
+          (* Ansi deletes parameters that are empty or too large for it, which
+             moves the later ones up, so write out the default for an empty one
+             and cap a large one. *)
+          val default =
+            if Char.contains "mJK" final then "0" else "1"
+          fun param f =
+            if f = "" then default
+            else if CharVector.all Char.isDigit f
+                    andalso (case IntInf.fromString f of
+                                 SOME n => n > 2147483647 | NONE => false)
+            then "2147483647"
+            else f
+          fun params b =
+            let val fs = String.fields (fn c => c = #";") b
+            in
+              String.concatWith ";"
+                (List.map param
+                   (if final = #"m" then List.filter (not o colonColour) fs else fs))
+            end
           fun run b =
-            case Ansi.parse ("\027[" ^ (if final = #"m" then dropColonColours b else b)
-                             ^ String.str final) of
-                (* parameters out of range were dropped, not left empty *)
+            case Ansi.parse ("\027[" ^ params b ^ String.str final) of
+                (* what is left was not numbers, or was taken out here *)
                 [Ansi.Sgr []] => if CharVector.exists Char.isDigit b then ()
                                  else handle_ (Ansi.Sgr [])
               | frs => List.app handle_ frs
