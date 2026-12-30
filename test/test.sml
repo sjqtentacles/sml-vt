@@ -155,6 +155,51 @@ structure Tests = struct
     val () = screen "LF after a full line moves one row" (3,3) ["abc\nd"] "abc\nd  \n   "
     val () = screen "SGR keeps the wrap" (3,2) ["abc\027[1md"] "abc\nd  "
 
+    val () = section "omitted and zero parameters"
+    val () = cursorAt "CUP with no row" (10,10) ["\n\027[;5H"] (4,0)
+    val () = cursorAt "CUP with no column" (10,10) ["\027[5;H"] (0,4)
+    val () = cursorAt "HVP with no row" (10,10) ["\n\027[;5f"] (4,0)
+    val () = cursorAt "CUP with neither" (10,10) ["ab\n\027[;H"] (0,0)
+    val () = cursorAt "CUP 0;0" (10,10) ["ab\n\027[0;0H"] (0,0)
+    val () = cursorAt "CUP with a huge row keeps the column" (10,10) ["\027[99999999999;5H"] (4,9)
+    val () = check "an empty SGR code is a reset"
+                   (let val c = V.cellAt (go (2,1) ["\027[1mA\027[;4mB"]) (1,0)
+                    in not (#bold c) andalso #underline c end)
+    val () = check "a trailing empty SGR code is a reset"
+                   (plain (V.cellAt (go (2,1) ["\027[1;mA"]) (0,0)))
+    val () = check "an empty colour index is 0"
+                   (let val c = V.cellAt (go (2,1) ["\027[38;5;;1mA"]) (0,0)
+                    in #fg c = A.Idx 0 andalso #bold c end)
+    val () = check "a huge colour index does not shift the next code"
+                   (let val c = V.cellAt (go (2,1) ["\027[38;5;99999999999;1;4mA"]) (0,0)
+                    in #fg c = A.Default andalso #bold c andalso #underline c end)
+    val () = screen "ED with an empty first parameter is ED 0" (3,1) ["abc\027[;2J"] "ab "
+    val () = cursorAt "CUU 0" (3,3) ["\n\n\027[0A"] (0,1)
+    val () = cursorAt "CUD 0" (3,3) ["\027[0B"] (0,1)
+    val () = screen "CUF 0" (3,1) ["\027[0CX"] " X "
+    val () = screen "CUB 0" (4,1) ["abc\027[0DX"] "abX "
+    val () = cursorAt "CNL 0" (3,3) ["a\027[0E"] (0,1)
+    val () = cursorAt "CPL 0" (3,3) ["\n\na\027[0F"] (0,1)
+    val () = cursorAt "CHA 0" (3,3) ["ab\027[0G"] (0,0)
+    val () = screen "SU 0" (1,3) ["a\nb\nc\027[0S"] "b\nc\n "
+    val () = screen "SD 0" (1,3) ["a\nb\nc\027[0T"] " \na\nb"
+
+    val () = section "grid dimensions"
+    fun dimensions name d =
+      check name ((ignore (V.empty d); false) handle V.Dimensions => true | _ => false)
+    val () = dimensions "negative columns" (~1, 1)
+    val () = dimensions "negative rows" (1, ~1)
+    val () = dimensions "both negative" (~1, ~1)
+    val () = dimensions "2^32 cells" (65536, 65536)
+    val () = List.app
+      (fn (c, r) =>
+         check (Int.toString c ^ "x" ^ Int.toString r ^ " ignores text, controls and sequences")
+           (List.all
+              (fn s => (V.cursor (go (c, r) [s, s]) = (0, 0)) handle _ => false)
+              ["a", "ab\ncd\n", "\t\b\r\v", "\027[K", "\027[1K", "\027[2K",
+               "\027[S", "\027[T", "\027[3;3H", "\027[C", "\027[31mX\027[m"]))
+      [(0, 0), (0, 3), (3, 0)]
+
     val () = section "scroll up and down"
     val () = screen "SD 1" (1,3) ["a\nb\nc\027[T"] " \na\nb"
     val () = screen "SD 2" (1,3) ["a\nb\nc\027[2T"] " \n \na"

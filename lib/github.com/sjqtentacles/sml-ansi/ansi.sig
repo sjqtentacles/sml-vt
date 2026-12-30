@@ -12,13 +12,15 @@ sig
     | Erase of { what : char, n : int }                  (* J / K *)
     | Scroll of { up : bool, n : int }                   (* S / T *)
     | Save | Restore                                      (* s / u *)
-    | Unknown of string
+    | Unknown of string     (* any other or incomplete CSI sequence, verbatim *)
 
   val parse  : string -> fragment list
+  (* text only; no ESC byte is ever left in the result *)
   val strip  : string -> string
   val render : fragment list -> string
 
-  (* SGR builders *)
+  (* SGR builders.  Negative parameters are written as 0; Idx and Rgb
+     components are clamped to 0..255. *)
   val sgr   : int list -> string
   val fg    : color -> string
   val bg    : color -> string
